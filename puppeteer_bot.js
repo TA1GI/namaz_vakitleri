@@ -1,8 +1,7 @@
-const puppeteer = require('puppeteer');
 const fs = require('fs');
 const path = require('path');
 
-// PHP botunun hata aldığı ve sadece manuel CAPTCHA ile açılan ilçeler
+// PHP botunun hata alması ihtimaline karşı yedek (Headless Browser) listesi
 const hata_veren_ilceler = {
     "Sultanhanı": 20069,
     "Adaklı": 17889,
@@ -15,13 +14,11 @@ const hata_veren_ilceler = {
     "Sarayönü": 17874
 };
 
-// PHP botu `.` yani ana dizine kaydediyordu, onunla aynı klasör olmalı.
 const DATA_DIR = __dirname;
 
-// PHP'deki sanitizeDistrictName fonksiyonunun JavaScript karşılığı
 function sanitizeDistrictName(name) {
     const map = {
-        'ç': 'c', 'ğ': 'g', 'i': 'i', 'ı': 'i', 'ö': 'o', 'ş': 's', 'ü': 'u',
+        'ç': 'C', 'ğ': 'G', 'i': 'I', 'ı': 'I', 'ö': 'O', 'ş': 'S', 'ü': 'U',
         'Ç': 'C', 'Ğ': 'G', 'İ': 'I', 'I': 'I', 'Ö': 'O', 'Ş': 'S', 'Ü': 'U'
     };
     let cleanName = name.replace(/[çğiıöşüÇĞİIÖŞÜ]/g, match => map[match]);
@@ -29,12 +26,142 @@ function sanitizeDistrictName(name) {
     return cleanName;
 }
 
-async function scrapePrayerTimes() {
-    console.log("Puppeteer (Headless Browser) başlatılıyor...");
+function groupByYear(entries) {
+    const groups = {};
+    if (!Array.isArray(entries)) return groups;
+    for (const entry of entries) {
+        const m = (entry.miladiTarih || '').match(/\b(20\d{2})\b/);
+        if (m) {
+            const y = parseInt(m[1], 10);
+            if (!groups[y]) groups[y] = [];
+            groups[y].push(entry);
+        }
+    }
+    return groups;
+}
 
-    // Tarayıcı ayarları: Bot korumasını olabildiğince atlatmak için yapılandırıldı
+function saveAtomicJson(filepath, data) {
+    if (!Array.isArray(data) || data.length < 300) {
+        return false;
+    }
+    const tmpPath = `${filepath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 4), 'utf8');
+    fs.renameSync(tmpPath, filepath);
+    return true;
+}
+
+async function fetchYearWithPuppeteer(browser, districtId, targetYear) {
+    const context = await browser.createBrowserContext();
+    const page = await context.newPage();
+    await page.setUserAgent(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    );
+
+    try {
+        const url = `https://namazvakitleri.diyanet.gov.tr/tr-TR/${districtId}`;
+        await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 });
+
+        await Promise.all([
+            page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }),
+            page.evaluate((year) => {
+                const form = document.createElement('form');
+                form.method = 'POST';
+                form.action = window.location.href;
+                const yrInput = document.createElement('input');
+                yrInput.name = 'year';
+                yrInput.value = year.toString();
+                form.appendChild(yrInput);
+                document.body.appendChild(form);
+                form.submit();
+            }, targetYear)
+        ]);
+
+        await page.waitForFunction(() => {
+            const rows = document.querySelectorAll('#tab-2 table tbody tr');
+            return rows.length > 300;
+        }, { timeout: 15000 });
+
+        const prayerData = await page.evaluate(() => {
+            const rows = document.querySelectorAll('#tab-2 table tbody tr');
+            const data = [];
+            rows.forEach(row => {
+                const columns = row.querySelectorAll('td');
+                if (columns.length >= 8) {
+                    data.push({
+                        miladiTarih: columns[0].innerText.trim(),
+                        hicriTarih: columns[1].innerText.trim(),
+                        imsak: columns[2].innerText.trim(),
+                        gunes: columns[3].innerText.trim(),
+                        ogle: columns[4].innerText.trim(),
+                        ikindi: columns[5].innerText.trim(),
+                        aksam: columns[6].innerText.trim(),
+                        yatsi: columns[7].innerText.trim()
+                    });
+                }
+            });
+            return data;
+        });
+
+        // Hedef yıl doğrulaması (Diyanet henüz yüklemediyse eski yılı döndürmüş olabilir)
+        const hasTargetYear = prayerData.some(d => (d.miladiTarih || '').includes(String(targetYear)));
+        if (!hasTargetYear || prayerData.length < 300) {
+            return null;
+        }
+        return prayerData;
+    } finally {
+        await page.close();
+        await context.close();
+    }
+}
+
+async function scrapePrayerTimes() {
+    const now = new Date();
+    const istanbulTime = new Date(now.toLocaleString('en-US', { timeZone: 'Europe/Istanbul' }));
+    const currentYear = istanbulTime.getFullYear();
+    const currentMonth = istanbulTime.getMonth() + 1; // 1..12
+
+    // PHP botu ile birebir aynı 2 yıllık hedef mantığı:
+    // Ekim-Aralık aylarında [currentYear, currentYear + 1], Ocak-Eylül aylarında [currentYear]
+    const requiredYears = [currentYear];
+    if (currentMonth >= 10) {
+        requiredYears.push(currentYear + 1);
+    }
+
+    // Önce gerçekten eksik yılı olan ilçe var mı kontrol et (gereksiz tarayıcı başlatma ve 2 yıllık dosyayı ezme engellenir!)
+    const tasks = [];
+    for (const [districtName, districtId] of Object.entries(hata_veren_ilceler)) {
+        const sanitizedName = sanitizeDistrictName(districtName);
+        const filename = `${sanitizedName}_${districtId}.json`;
+        const filepath = path.join(DATA_DIR, filename);
+
+        let existing = [];
+        if (fs.existsSync(filepath)) {
+            try {
+                existing = JSON.parse(fs.readFileSync(filepath, 'utf8'));
+            } catch (_) {
+                existing = [];
+            }
+        }
+
+        const yearGroups = groupByYear(existing);
+        const missingYears = requiredYears.filter(y => !yearGroups[y] || yearGroups[y].length < 300);
+
+        if (missingYears.length === 0) {
+            console.log(`[Puppeteer] ${districtName} (${districtId}) zaten güncel (${existing.length} gün) -> ATLANDI.`);
+        } else {
+            tasks.push({ districtName, districtId, filename, filepath, yearGroups, missingYears });
+        }
+    }
+
+    if (tasks.length === 0) {
+        console.log('[Puppeteer] Tüm yedek ilçeler PHP botu tarafından güncellenmiş, ek işleme gerek yok.');
+        return;
+    }
+
+    console.log(`Puppeteer başlatılıyor (${tasks.length} eksik ilçe tamamlanacak)...`);
+    const puppeteer = require('puppeteer');
     const browser = await puppeteer.launch({
-        headless: "new",
+        headless: 'new',
         args: [
             '--no-sandbox',
             '--disable-setuid-sandbox',
@@ -42,102 +169,59 @@ async function scrapePrayerTimes() {
         ]
     });
 
-    for (const [districtName, districtId] of Object.entries(hata_veren_ilceler)) {
-        // Her ilçe için TAMAMEN izole edilmiş (çerez, önbellek sıfır) yeni bir gizli pencere aç (Session çakışmasını önler)
-        const context = await browser.createBrowserContext();
-        const page = await context.newPage();
-        await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+    try {
+        for (const task of tasks) {
+            const { districtName, districtId, filename, filepath, yearGroups, missingYears } = task;
+            console.log(`\nİndiriliyor: ${districtName} (${districtId}) -> Eksik yıllar: ${missingYears.join(', ')}`);
 
-        try {
-            console.log(`\nİndiriliyor: ${districtName} (${districtId}) ...`);
-
-            const url = `https://namazvakitleri.diyanet.gov.tr/tr-TR/${districtId}`;
-            await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 });
-
-            // Diyanet sayfası normalde ilk girişte POST isteği almazsa aylık (30 günlük) tabloyu gösteriyor.
-            // Yıllık veriyi alabilmek için, tıpkı tarayıcıda olduğu gibi "Yıl" listesini bulup tıklamamız gerekiyor
-            // Ancak, en garantili yol: POST ile veya AJAX benzeri form göndererek hedef yılı yollamaktır.
-
-            // Yıl belirleme mantığı (PHP botu ile tamamen aynı)
-            const now = new Date();
-            const istanbulTime = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Istanbul" }));
-            let targetYear = istanbulTime.getFullYear() + 1; // Normalde hep bir sonraki yıl
-            if (istanbulTime.getMonth() === 0) { // Eğer Ocak ayındaysak (0 = Ocak) mevcut yılı indir
-                targetYear = istanbulTime.getFullYear();
-            }
-
-            // Form yollama ve Sayfa yükleme senkronizasyonu
-            await Promise.all([
-                page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }),
-                page.evaluate((id, year) => {
-                    const form = document.createElement("form");
-                    form.method = "POST";
-                    // URL yönlendirme kayıplarını (POST -> GET dönüşümünü) engellemek için mevcut uzun adrese POST ediyoruz:
-                    form.action = window.location.href;
-                    const yrInput = document.createElement("input");
-                    yrInput.name = "year";
-                    yrInput.value = year.toString();
-                    form.appendChild(yrInput);
-                    document.body.appendChild(form);
-                    form.submit();
-                }, districtId, targetYear)
-            ]);
-
-            // Yeni sayfanın tab-2'sinde YILLIK (en az 300 satır) gelene kadar bekle!
-            // Bu sayede 30 günlük aylık sayfayı çekerse bot bunu tam çekemedim sayıp hata verdirecek.
-            await page.waitForFunction(() => {
-                const rows = document.querySelectorAll('#tab-2 table tbody tr');
-                return rows.length > 300;
-            }, { timeout: 15000 });
-
-            // Sayfanın DOM yapısına erişip JSON verisini ayıkla
-            const prayerData = await page.evaluate(() => {
-                const rows = document.querySelectorAll('#tab-2 table tbody tr');
-                const data = [];
-                rows.forEach(row => {
-                    const columns = row.querySelectorAll('td');
-                    if (columns.length >= 8) {
-                        data.push({
-                            miladiTarih: columns[0].innerText.trim(),
-                            hicriTarih: columns[1].innerText.trim(),
-                            imsak: columns[2].innerText.trim(),
-                            gunes: columns[3].innerText.trim(),
-                            ogle: columns[4].innerText.trim(),
-                            ikindi: columns[5].innerText.trim(),
-                            aksam: columns[6].innerText.trim(),
-                            yatsi: columns[7].innerText.trim()
-                        });
+            // Eski yılları arşivle, güncel yılları koru
+            const preserved = {};
+            for (const [yStr, days] of Object.entries(yearGroups)) {
+                const y = parseInt(yStr, 10);
+                if (y < currentYear) {
+                    const archiveDir = path.join(DATA_DIR, String(y));
+                    const archiveFile = path.join(archiveDir, filename);
+                    if (!fs.existsSync(archiveFile) && days.length >= 300) {
+                        fs.mkdirSync(archiveDir, { recursive: true });
+                        fs.writeFileSync(archiveFile, JSON.stringify(days, null, 4), 'utf8');
                     }
-                });
-                return data;
-            });
-
-            if (prayerData.length > 0) {
-                const sanitizedName = sanitizeDistrictName(districtName);
-                const filename = `${sanitizedName}_${districtId}.json`;
-                const filepath = path.join(DATA_DIR, filename);
-
-                // Formatta tutarlılık için PHP ile aynı JSON çıktısını yarat
-                fs.writeFileSync(filepath, JSON.stringify(prayerData, null, 4), 'utf8');
-                console.log(`  -> BAŞARILI! ${prayerData.length} gün (yıllık) veri kaydedildi: ${filename}`);
-            } else {
-                console.log(`  -> HATA! Tablo var ama veri çıkartılamadı.`);
+                } else {
+                    preserved[y] = days;
+                }
             }
 
-            // Firewall'a peşpeşe asılmamak için aralara 3 saniye bekleme süresi koy.
-            await new Promise(r => setTimeout(r, 3000));
+            let downloadedAny = false;
+            for (const targetYear of missingYears) {
+                try {
+                    const yearData = await fetchYearWithPuppeteer(browser, districtId, targetYear);
+                    if (yearData) {
+                        preserved[targetYear] = yearData;
+                        downloadedAny = true;
+                        console.log(`  -> ${targetYear} yılı çekildi (${yearData.length} gün).`);
+                    } else {
+                        console.log(`  -> UYARI: ${targetYear} yılı Diyanet'ten alınamadı.`);
+                    }
+                } catch (err) {
+                    console.log(`  -> HATA (${targetYear}): ${err.message}`);
+                }
+                await new Promise(r => setTimeout(r, 2500));
+            }
 
-        } catch (error) {
-            console.log(`  -> HATA! Sayfa yüklenemedi veya CAPTCHA aşılamadı: ${error.message}`);
-        } finally {
-            // Memory leak (bellek sızıntısı) ve geçmiş cache çakışmasını engellemek için sekmeyi ve profili tamamen kapat
-            await page.close();
-            await context.close();
+            if (downloadedAny) {
+                const sortedYears = Object.keys(preserved).map(Number).sort((a, b) => a - b);
+                const combined = [];
+                for (const y of sortedYears) {
+                    combined.push(...preserved[y]);
+                }
+                if (saveAtomicJson(filepath, combined)) {
+                    console.log(`  -> BAŞARILI! Toplam ${combined.length} gün kaydedildi: ${filename}`);
+                }
+            }
         }
+    } finally {
+        await browser.close();
+        console.log('\nPuppeteer işlemi tamamlandı.');
     }
-
-    await browser.close();
-    console.log("\nPuppeteer işlemi tamamlandı.");
 }
 
 scrapePrayerTimes();

@@ -1,115 +1,178 @@
 <?php
 // =============================================================
-// NAMAZ VAKİTLERİ OTOMASYON BOTU (FİNAL PRODUCTION - v4.0)
+// NAMAZ VAKİTLERİ OTOMASYON BOTU (FİNAL PRODUCTION - v4.1)
+// =============================================================
+// - 81 İl / 869 İlçe tam listesi (Babaeski, Meram, Sarayönü dahil)
+// - İki yıllık kesintisiz veri birleştirme + eski yılları arşivleme
+// - Mevcut yıl eksikse önce mevcut yılı tamamlama, Ekim-Aralık döneminde gelecek yılı ekleme
+// - Boş veri / <300 gün koruması ve Atomik dosya yazma (.tmp -> .json)
 // =============================================================
 
-// AYARLAR
-define('BATCH_LIMIT', 1000); // Tek seferde tüm Türkiye'yi (810+) denesin.
-define('DATA_DIR', '.');     // Ana dizine kaydet.
-define('MAX_CONSECUTIVE_ERRORS', 5); // Üst üste 5 hata alırsa ban yedik demektir, DUR.
+define('BATCH_LIMIT', 1000);
+define('DATA_DIR', '.');
+define('MAX_CONSECUTIVE_ERRORS', 5);
 
-// BAŞLANGIÇ
 @set_time_limit(0);
 ignore_user_abort(true);
 date_default_timezone_set('Europe/Istanbul');
 ini_set('display_errors', 1);
 error_reporting(E_ALL);
 
-// =============================================================
-// 1. AKILLI GÜNCELLEME VE ARŞİVLEME MODÜLÜ (İKİ YILLIK MİMARİ)
-// =============================================================
-// Arşivleme ve güncelleme işlemleri artık birlikte akilli_guncelleme() fonksiyonunda yapılmaktadır.
-// 1 Ocak bağımlılığı tamamen kaldırılmıştır.
+$mevcut_yil = (int)date('Y');
+$mevcut_ay  = (int)date('n');
 
-$target_year = (int)date('Y') + 1; 
-echo "Hedef Yıl (İndirilecek): $target_year\n";
+// Ekim (10), Kasım (11), Aralık (12) aylarında hem mevcut yıl hem gelecek yıl hedeflenir.
+// Ocak - Eylül aylarında çalıştırılırsa eksik ilçelerin mevcut yılı tamamlanır.
+$hedef_yillar = [$mevcut_yil];
+if ($mevcut_ay >= 10) {
+    $hedef_yillar[] = $mevcut_yil + 1;
+}
+
+echo "Mevcut Yıl: $mevcut_yil (Ay: $mevcut_ay)\n";
+echo "Kontrol Edilecek Yıllar: " . implode(', ', $hedef_yillar) . "\n";
 echo "Limit: " . BATCH_LIMIT . "\n";
 
 // =============================================================
-// 3. FONKSİYONLAR
+// FONKSİYONLAR
 // =============================================================
 
-function akilli_guncelleme($filepath, $district_id, $target_year) {
-    $mevcut_yil = (int)date('Y');
-    
+function saveAtomicJson($filepath, $data) {
+    if (!is_array($data) || count($data) < 300) {
+        return false; // Güvenlik kilidi: 300 günden az veriyle asla çalışan dosyayı ezme!
+    }
+    $tmp = $filepath . '.tmp';
+    $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    if ($json !== false && file_put_contents($tmp, $json) !== false) {
+        return rename($tmp, $filepath);
+    }
+    @unlink($tmp);
+    return false;
+}
+
+function akilli_guncelleme($filepath, $district_id, $hedef_yillar, $mevcut_yil) {
     // 1. Mevcut dosyayı oku
     $mevcut_data = [];
     if (file_exists($filepath) && filesize($filepath) > 0) {
         $mevcut_data = json_decode(file_get_contents($filepath), true);
-        if (!is_array($mevcut_data)) $mevcut_data = [];
+        if (!is_array($mevcut_data)) {
+            $mevcut_data = [];
+        }
     }
 
-    // 2. Yılları grupla
+    // 2. Yıllara göre grupla
     $yil_gruplari = [];
     foreach ($mevcut_data as $gun) {
-        if (preg_match('/\b(20\d{2})\b/', $gun['miladiTarih'], $match)) {
+        if (isset($gun['miladiTarih']) && preg_match('/\b(20\d{2})\b/', $gun['miladiTarih'], $match)) {
             $yil_gruplari[$match[1]][] = $gun;
         }
     }
 
-    // 3. Eski yılları arşivle, yenileri koru
-    $korunan_data = [];
+    // 3. Hangi hedef yıllar eksik kontrol et
+    $eksik_yillar = [];
+    foreach ($hedef_yillar as $hy) {
+        $hy_str = (string)$hy;
+        if (!isset($yil_gruplari[$hy_str]) || count($yil_gruplari[$hy_str]) < 300) {
+            $eksik_yillar[] = $hy;
+        }
+    }
+
+    // 4. Eski yılları (< mevcut_yil) arşivle, güncel yılları (>= mevcut_yil) koru
+    $korunan_yillar = [];
+    $arsiv_yapildi = false;
     foreach ($yil_gruplari as $yil => $gunler) {
         if ((int)$yil < $mevcut_yil) {
             $arsiv_klasor = DATA_DIR . '/' . $yil;
             $arsiv_dosya  = $arsiv_klasor . '/' . basename($filepath);
-            
-            if (!file_exists($arsiv_dosya)) {
-                if (!is_dir($arsiv_klasor)) mkdir($arsiv_klasor, 0755, true);
+
+            if (!file_exists($arsiv_dosya) && count($gunler) >= 300) {
+                if (!is_dir($arsiv_klasor)) {
+                    mkdir($arsiv_klasor, 0755, true);
+                }
                 file_put_contents($arsiv_dosya, json_encode($gunler, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
             }
+            $arsiv_yapildi = true;
         } else {
-            $korunan_data = array_merge($korunan_data, $gunler);
+            $korunan_yillar[(int)$yil] = $gunler;
         }
     }
 
-    // 4. Hedef yıl zaten varsa atla
-    if (isset($yil_gruplari[(string)$target_year]) && count($yil_gruplari[(string)$target_year]) > 300) {
-        // Eski yıl arşivlendiği için dosyayı kalan verilerle güncelle
-        if (count($korunan_data) !== count($mevcut_data)) {
-            file_put_contents($filepath, json_encode($korunan_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    // 5. Eksik hedef yıl yoksa (tüm hedef yıllar zaten mevcutsa)
+    if (empty($eksik_yillar)) {
+        if ($arsiv_yapildi) {
+            ksort($korunan_yillar);
+            $birlesik = [];
+            foreach ($korunan_yillar as $g) {
+                $birlesik = array_merge($birlesik, $g);
+            }
+            if (count($birlesik) >= 300) {
+                saveAtomicJson($filepath, $birlesik);
+            }
         }
         return "ATLANDI";
     }
 
-    // 5. Yeni yılı Diyanet'ten indir
-    $html = fetchPrayerTimesHtml($district_id, $target_year);
-    if (!$html) return "HATA_BAGLANTI";
+    // 6. Eksik yılları sırayla Diyanet'ten indir
+    $indirilen_yil_sayisi = 0;
+    $son_hata = "";
 
-    $yeni_data = parsePrayerTimes($html);
-    if (!$yeni_data || count($yeni_data) < 300) return "HATA_VERIYOK";
-
-    // KONTROL: Diyanet henüz hedef yılı yüklemediyse, eski yılı döndürüyor olabilir.
-    // İndirilen veride gerçekten hedef yıl var mı diye kontrol et:
-    $hedef_yil_bulundu = false;
-    foreach ($yeni_data as $gun) {
-        if (strpos($gun['miladiTarih'], (string)$target_year) !== false) {
-            $hedef_yil_bulundu = true;
-            break;
+    foreach ($eksik_yillar as $target_year) {
+        $html = fetchPrayerTimesHtml($district_id, $target_year);
+        if (!$html) {
+            $son_hata = "HATA_BAGLANTI ($target_year)";
+            continue;
         }
-    }
-    
-    if (!$hedef_yil_bulundu) {
-        // Eski yıl arşivlendiği için dosyayı kalan verilerle (korunan_data) güncelle
-        if (count($korunan_data) !== count($mevcut_data)) {
-            file_put_contents($filepath, json_encode($korunan_data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+
+        $yeni_data = parsePrayerTimes($html);
+        if (!$yeni_data || count($yeni_data) < 300) {
+            $son_hata = "HATA_VERIYOK ($target_year)";
+            continue;
         }
-        return "HATA_HEDEF_YOK (Diyanet henüz $target_year yüklememiş)";
+
+        // Diyanet henüz hedef yılı yüklemediyse eski yılı döndürüyor olabilir; doğrula:
+        $hedef_yil_bulundu = false;
+        foreach ($yeni_data as $gun) {
+            if (strpos($gun['miladiTarih'], (string)$target_year) !== false) {
+                $hedef_yil_bulundu = true;
+                break;
+            }
+        }
+
+        if (!$hedef_yil_bulundu) {
+            $son_hata = "HATA_HEDEF_YOK (Diyanet henüz $target_year yüklememiş)";
+            continue;
+        }
+
+        $korunan_yillar[(int)$target_year] = $yeni_data;
+        $indirilen_yil_sayisi++;
     }
 
-    // 6. Birleştir ve kaydet
-    $birlesik = array_merge($korunan_data, $yeni_data);
-    if (file_put_contents($filepath, json_encode($birlesik, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE))) {
-        return "OK (" . count($birlesik) . " gün)";
+    // 7. Kronolojik birleştir ve yalnızca >= 300 gün veri varsa atomik kaydet
+    ksort($korunan_yillar);
+    $birlesik = [];
+    foreach ($korunan_yillar as $g) {
+        $birlesik = array_merge($birlesik, $g);
     }
-    return "HATA_YAZMA";
+
+    if ($indirilen_yil_sayisi > 0) {
+        if (saveAtomicJson($filepath, $birlesik)) {
+            return "OK (" . count($birlesik) . " gün)";
+        }
+        return "HATA_YAZMA";
+    }
+
+    // Yeni yıl henüz Diyanet'te yoksa ama elimizde mevcut yıl (>= 300 gün) varsa ve eski yıl arşivlendiyse güncelle
+    if ($arsiv_yapildi && count($birlesik) >= 300) {
+        saveAtomicJson($filepath, $birlesik);
+    }
+
+    return $son_hata ?: "HATA_BILINMEYEN";
 }
 
 function fetchPrayerTimesHtml($district_id, $year) {
     $url = "https://namazvakitleri.diyanet.gov.tr/tr-TR/{$district_id}";
     $ch = curl_init($url);
     $headers = [
-        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Referer: https://namazvakitleri.diyanet.gov.tr/',
         'Connection: keep-alive'
@@ -121,8 +184,7 @@ function fetchPrayerTimesHtml($district_id, $year) {
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
     curl_setopt($ch, CURLOPT_POST, true);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query(['year' => $year]));
-    
-    // Cookie simülasyonu
+
     curl_setopt($ch, CURLOPT_COOKIEJAR, 'cookie.txt');
     curl_setopt($ch, CURLOPT_COOKIEFILE, 'cookie.txt');
 
@@ -159,13 +221,21 @@ function parsePrayerTimes($html) {
 }
 
 function sanitizeDistrictName($name) {
-    $name = str_replace(' ', '', $name);
-    $name = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $name);
+    // İşletim sistemi locale ayarından bağımsız, %100 deterministik Türkçe karakter dönüşümü
+    $tr_map = [
+        'Ç' => 'C', 'ç' => 'C',
+        'Ğ' => 'G', 'ğ' => 'G',
+        'İ' => 'I', 'ı' => 'I', 'I' => 'I', 'i' => 'I',
+        'Ö' => 'O', 'ö' => 'O',
+        'Ş' => 'S', 'ş' => 'S',
+        'Ü' => 'U', 'ü' => 'U',
+    ];
+    $name = strtr($name, $tr_map);
     $name = preg_replace('/[^A-Za-z0-9]/', '', $name);
     return strtoupper($name);
 }
 
-// TAM LİSTE
+// TAM LİSTE (81 İl, 869 İlçe)
 $locations_json = '{
     "Adana": {"Adana":9146,"Aladağ":9147,"Ceyhan":9148,"Feke":9149,"İmamoğlu":9150,"Karaisalı":9151,"Karataş":9152,"Kozan":9153,"Pozantı":9154,"Saimbeyli":9155,"Tufanbeyli":9156,"Yumurtalık":9157},
     "Adıyaman": {"Adıyaman":9158,"Besni":9159,"Çelikhan":9160,"Gerger":9161,"Gölbaşı":9162,"Kahta":9163,"Samsat":9164,"Sincik":9165,"Tut":9166},
@@ -216,10 +286,10 @@ $locations_json = '{
     "Kayseri": {"Akkışla":9615,"Bünyan":9616,"Develi":9617,"Felahiye":9618,"İncesu":9619,"Kayseri":9620,"Özvatan":9621,"Pınarbaşı":9622,"Sarıoğlan":9623,"Sarız":9624,"Tomarza":9625,"Yahyalı":9626,"Yeşilhisar":9627},
     "Kilis": {"Elbeyli":9628,"Kilis":9629,"Musabeyli":9630,"Polateli":17907},
     "Kırıkkale": {"Balışeyh":9631,"Çelebi":9632,"Delice":9633,"Karakeçili":9634,"Keskin":17897,"Kırıkkale":9635,"Sulakyurt":9636},
-    "Kırklareli": {"Demirköy":9637,"Kırklareli":9638,"Lüleburgaz":9639,"Pehlivanköy":9640,"Pınarhisar":9641,"Vize":9642},
+    "Kırklareli": {"Babaeski":17903,"Demirköy":9637,"Kırklareli":9638,"Lüleburgaz":9639,"Pehlivanköy":9640,"Pınarhisar":9641,"Vize":9642},
     "Kırşehir": {"Akçakent":20039,"Akpınar":9643,"Çiçekdağı":9644,"Kaman":9645,"Kırşehir":9646,"Mucur":9647},
     "Kocaeli": {"Çayırova":9648,"Darıca":9649,"Dilovası":9650,"Gebze":9651,"Kandıra":9652,"Karamürsel":9653,"Kartepe":17902,"Kocaeli":9654,"Körfez":9655},
-    "Konya": {"Ahırlı":9656,"Akören":9657,"Akşehir":9658,"Altınekin":9659,"Beyşehir":9660,"Bozkır":9661,"Çeltik":9662,"Cihanbeyli":9663,"Çumra":9664,"Derbent":9665,"Derebucak":9666,"Doğanhisar":9667,"Emirgazi":9668,"Ereğli":9669,"Güneysınır":9670,"Hadim":16704,"Halkapınar":9671,"Hüyük":9672,"Ilgın":9673,"Kadınhanı":9674,"Karapınar":9675,"Karatay":17872,"Konya":9676,"Kulu":9677,"Selçuklu":17871,"Seydişehir":9678,"Taşkent":17873,"Tuzlukçu":9679,"Yalıhüyük":9680,"Yunak":9681},
+    "Konya": {"Ahırlı":9656,"Akören":9657,"Akşehir":9658,"Altınekin":9659,"Beyşehir":9660,"Bozkır":9661,"Çeltik":9662,"Cihanbeyli":9663,"Çumra":9664,"Derbent":9665,"Derebucak":9666,"Doğanhisar":9667,"Emirgazi":9668,"Ereğli":9669,"Güneysınır":9670,"Hadim":16704,"Halkapınar":9671,"Hüyük":9672,"Ilgın":9673,"Kadınhanı":9674,"Karapınar":9675,"Karatay":17872,"Konya":9676,"Kulu":9677,"Meram":17870,"Sarayönü":17874,"Selçuklu":17871,"Seydişehir":9678,"Taşkent":17873,"Tuzlukçu":9679,"Yalıhüyük":9680,"Yunak":9681},
     "Kütahya": {"Altıntaş":9682,"Aslanapa":9683,"Çavdarhisar":9684,"Domaniç":9685,"Dumlupınar":17906,"Emet":9686,"Gediz":9687,"Hisarcık":9688,"Kütahya":9689,"Pazarlar":9690,"Şaphane":9691,"Simav":9692,"Tavşanlı":9693},
     "Malatya": {"Akçadağ":9694,"Arapgir":9695,"Arguvan":9696,"Darende":9697,"Doğanşehir":9698,"Doğanyol":9699,"Hekimhan":9700,"Kale":9701,"Kuluncak":9702,"Malatya":9703,"Pütürge":9704,"Yazıhan":9705,"Yeşilyurt":9706},
     "Manisa": {"Ahmetli":9707,"Akhisar":9708,"Alaşehir":9709,"Demirci":9710,"Gölmarmara":9711,"Gördes":9712,"Kırkağaç":9713,"Köprübaşı":9714,"Kula":9715,"Manisa":9716,"Salihli":9717,"Sarıgöl":9718,"Saruhanlı":9719,"Selendi":9720,"Soma":9721,"Turgutlu":9722},
@@ -252,22 +322,20 @@ $locations_json = '{
 $locations = json_decode($locations_json, true);
 
 // =============================================================
-// 4. ANA İŞLEM DÖNGÜSÜ
+// ANA İŞLEM DÖNGÜSÜ
 // =============================================================
 
 $downloaded_count = 0;
-$consecutive_errors = 0; // Üst üste hata sayacı
+$consecutive_errors = 0;
 
 foreach ($locations as $province => $districts) {
     foreach ($districts as $district_name => $district_id) {
-        
-        // Kotayı ve Hata Limitini kontrol et
         if ($downloaded_count >= BATCH_LIMIT) {
             echo "--------------------------------------------------\n";
             echo "[LİMİT] Kota doldu ($downloaded_count ilçe). İşlem durduruluyor.\n";
             exit;
         }
-        
+
         if ($consecutive_errors >= MAX_CONSECUTIVE_ERRORS) {
             echo "--------------------------------------------------\n";
             echo "[HATA] Üst üste $consecutive_errors kez hata alındı (IP Engeli olabilir). İşlem durduruluyor.\n";
@@ -279,8 +347,8 @@ foreach ($locations as $province => $districts) {
         $filepath = DATA_DIR . '/' . $filename;
 
         echo "İşleniyor: $province - $district_name ($district_id) ... ";
-        $sonuc = akilli_guncelleme($filepath, $district_id, $target_year);
-        
+        $sonuc = akilli_guncelleme($filepath, $district_id, $hedef_yillar, $mevcut_yil);
+
         if ($sonuc === "ATLANDI") {
             echo "Zaten güncel (ATLANDI)\n";
         } elseif (strpos($sonuc, "OK") === 0) {
